@@ -27,7 +27,7 @@ skip_collections) from _config.yml, which allow developers to
 temporarily suppress certain collections during development.
 Legacy names (hide_stories, hide_collections) are also supported.
 
-Version: v1.0.0-beta
+Version: v1.5.0
 """
 
 import argparse
@@ -47,6 +47,7 @@ from telar.glossary import process_glossary_links, load_glossary_terms
 from telar.markdown import read_markdown_file, process_inline_content
 from telar.core import find_csv_with_fallback
 from telar.latex import has_latex
+from telar.media_type import detect_media_type, AUDIO_EXTENSIONS
 
 # Fields already handled explicitly in generate_objects() frontmatter.
 # Any key NOT in this set is treated as a custom field and written to extra_metadata.
@@ -61,40 +62,9 @@ KNOWN_OBJECT_FIELDS = {
 }
 
 
-# Video URL patterns for media type auto-detection
-_VIDEO_URL_PATTERNS = ['youtube.com', 'youtu.be', 'vimeo.com', 'drive.google.com']
-
-# Audio file extensions supported (must match audio-card.js in card runtime)
-_AUDIO_EXTENSIONS = ['.mp3', '.ogg', '.m4a', '.MP3', '.OGG', '.M4A']
-
-
-def detect_media_type(source_url, object_id):
-    """Auto-detect media type for gallery Type filter.
-
-    Checks source URL for known video hosts first, then looks for an audio
-    file matching the object_id in telar-content/objects/. Defaults to 'Image'.
-
-    Args:
-        source_url: The object's source_url field (may be None or empty).
-        object_id:  The object's ID, used to find matching audio files on disk.
-
-    Returns:
-        str: 'Video', 'Audio', or 'Image'.
-    """
-    url = (source_url or '').strip()
-
-    # Check for video URL patterns first
-    if any(pat in url for pat in _VIDEO_URL_PATTERNS):
-        return 'Video'
-
-    # Check for audio file in objects content directory
-    objects_content_dir = Path('telar-content/objects')
-    if objects_content_dir.exists():
-        for ext in _AUDIO_EXTENSIONS:
-            if (objects_content_dir / f'{object_id}{ext}').exists():
-                return 'Audio'
-
-    return 'Image'
+# Media-type detection (detect_media_type, VIDEO_URL_PATTERNS, AUDIO_EXTENSIONS)
+# now lives in the telar.media_type leaf module — imported above — so this file
+# and telar.search share one implementation instead of two that could diverge.
 
 
 def _yaml_escape(value):
@@ -194,7 +164,7 @@ def generate_objects():
                     pass
 
             # File size and format from disk
-            for ext in _AUDIO_EXTENSIONS:
+            for ext in AUDIO_EXTENSIONS:
                 audio_path = Path(f'telar-content/objects/{object_id}{ext}')
                 if audio_path.exists():
                     size_bytes = audio_path.stat().st_size
@@ -324,7 +294,7 @@ def _generate_glossary_from_csv(csv_path, glossary_dir, glossary_terms):
         filepath = glossary_dir / f"{term_id}.md"
         output_content = f"""---
 term_id: {term_id}
-title: "{title}"{related_str}{latex_flag}
+title: "{_yaml_escape(title)}"{related_str}{latex_flag}
 layout: glossary
 ---
 
@@ -460,7 +430,7 @@ def generate_glossary():
             # Create markdown with frontmatter
             output_content = f"""---
 term_id: {term_id}
-title: "{term.get('title', term_id)}"
+title: "{_yaml_escape(term.get('title', term_id))}"
 layout: glossary
 demo: true
 ---
@@ -543,30 +513,28 @@ def generate_stories():
         # Use identifier for filename (no additional prefix)
         filepath = stories_dir / f"{identifier}.md"
 
-        # Build frontmatter (story_number remains numeric for display)
-        frontmatter = f"""---
-story_number: "{story_num}"
-title: "{story_title}"
-"""
-        if story_subtitle:
-            frontmatter += f'subtitle: "{story_subtitle}"\n'
-
+        # Build frontmatter as a dict and serialise via yaml.safe_dump so that
+        # quotes, colons, or newlines in author-supplied title/subtitle/byline
+        # cannot break out of their YAML fields. sort_keys=False keeps the
+        # human-friendly field order.
         story_byline = story.get('byline', '')
+        frontmatter_dict = {'title': story_title}
+        if story_subtitle:
+            frontmatter_dict['subtitle'] = story_subtitle
         if story_byline:
-            frontmatter += f'byline: "{story_byline}"\n'
-
+            frontmatter_dict['byline'] = story_byline
         if is_demo:
-            frontmatter += f'demo: true\n'
+            frontmatter_dict['demo'] = True
+        if story.get('show_sections'):
+            frontmatter_dict['show_sections'] = True
+        frontmatter_dict['sort_order'] = sort_order
+        frontmatter_dict['layout'] = 'story'
+        frontmatter_dict['data_file'] = identifier
 
-        frontmatter += f'sort_order: {sort_order}\n'
-
-        frontmatter += f"""layout: story
-data_file: {identifier}
----
-
-"""
-
-        content = frontmatter
+        frontmatter_body = yaml.safe_dump(
+            frontmatter_dict, default_flow_style=False, allow_unicode=True, sort_keys=False
+        )
+        content = f"---\n{frontmatter_body}---\n\n"
 
         with open(filepath, 'w') as f:
             f.write(content)
@@ -574,11 +542,44 @@ data_file: {identifier}
         demo_label = " [DEMO]" if is_demo else ""
         print(f"✓ Generated {filepath}{demo_label}")
 
-def generate_pages():
+FRONTMATTER_PATTERN = re.compile(r'^---\s*\n(.*?)\n---\s*\n(.*)$', re.DOTALL)
+
+
+def _parse_page_frontmatter(source_file):
+    """Parse a page markdown file. Returns (frontmatter_text, frontmatter_dict, body) or None on error."""
+    with open(source_file, 'r', encoding='utf-8') as f:
+        content = f.read()
+
+    match = FRONTMATTER_PATTERN.match(content)
+    if not match:
+        print(f"❌ Error: No frontmatter found in {source_file}")
+        print("  Pages must have YAML frontmatter (--- at start and end)")
+        return None
+
+    frontmatter_text = match.group(1)
+    body = match.group(2).strip()
+
+    try:
+        frontmatter_dict = yaml.safe_load(frontmatter_text) or {}
+    except yaml.YAMLError as e:
+        print(f"❌ Error: Invalid YAML frontmatter in {source_file}: {e}")
+        return None
+
+    return frontmatter_text, frontmatter_dict, body
+
+
+def generate_pages(telar_language='en'):
     """Generate processed page files from user markdown sources.
 
     Reads from telar-content/texts/pages/*.md, processes widgets and glossary links,
     and outputs to _jekyll-files/_pages/ for the pages collection.
+
+    Localization: a sister file with frontmatter `localized_for: <canonical>.md`
+    and `language: <code>` is treated as the localized version of <canonical>.md.
+    When `telar_language` matches the sister's `language`, the sister is used
+    in place of the canonical file but is output under the canonical filename
+    (so the URL is the same in both languages). Sister files for other
+    languages are skipped.
     """
     source_dir = Path('telar-content/texts/pages')
     output_dir = Path('_jekyll-files/_pages')
@@ -598,24 +599,41 @@ def generate_pages():
     # Load glossary terms for link processing
     glossary_terms = load_glossary_terms()
 
-    # Process each markdown file
+    # Pass 1: separate canonical pages from localized sisters and build a sister map
+    canonicals = []  # list of source files
+    sisters = {}     # {canonical_filename: {language: source_file}}
+
     for source_file in source_dir.glob('*.md'):
-        filename = source_file.name
-
-        with open(source_file, 'r', encoding='utf-8') as f:
-            content = f.read()
-
-        # Parse frontmatter and body
-        frontmatter_pattern = r'^---\s*\n(.*?)\n---\s*\n(.*)$'
-        match = re.match(frontmatter_pattern, content, re.DOTALL)
-
-        if not match:
-            print(f"❌ Error: No frontmatter found in {source_file}")
-            print("  Pages must have YAML frontmatter (--- at start and end)")
+        parsed = _parse_page_frontmatter(source_file)
+        if parsed is None:
             continue
+        _, fm, _ = parsed
+        if fm.get('localized_for'):
+            canonical = fm['localized_for']
+            lang = fm.get('language')
+            if not lang:
+                print(f"  Warning: {source_file.name} has localized_for but no language; skipping")
+                continue
+            sisters.setdefault(canonical, {})[lang] = source_file
+        else:
+            canonicals.append(source_file)
 
-        frontmatter_text = match.group(1)
-        body = match.group(2).strip()
+    # Pass 2: for each canonical page, pick the active-language source and process
+    for canonical_file in canonicals:
+        canonical_filename = canonical_file.name
+
+        # If a sister exists for the active language, use it; else use canonical
+        active_sister = sisters.get(canonical_filename, {}).get(telar_language)
+        if active_sister is not None:
+            source_file = active_sister
+            print(f"  Using {source_file.name} for {canonical_filename} (telar_language={telar_language})")
+        else:
+            source_file = canonical_file
+
+        parsed = _parse_page_frontmatter(source_file)
+        if parsed is None:
+            continue
+        frontmatter_text, _, body = parsed
 
         # Process body through the same pipeline as story layers
         warnings_list = []
@@ -639,8 +657,9 @@ def generate_pages():
         for warning in warnings_list:
             print(f"  Warning: {warning}")
 
-        # Write processed file to output directory
-        output_file = output_dir / filename
+        # Write processed file to output directory under the canonical filename,
+        # so the URL is stable across languages
+        output_file = output_dir / canonical_filename
 
         output_content = f"""---
 {frontmatter_text}
@@ -656,15 +675,13 @@ def generate_pages():
 
 
 def load_config():
-    """Load _config.yml and return development-features settings"""
+    """Load _config.yml and return the full config dict (empty dict if missing)."""
     config_path = Path('_config.yml')
     if not config_path.exists():
         return {}
 
     with open(config_path, 'r', encoding='utf-8') as f:
-        config = yaml.safe_load(f)
-
-    return config.get('development-features', {})
+        return yaml.safe_load(f) or {}
 
 
 def main():
@@ -687,8 +704,10 @@ def main():
     print("Generating Jekyll collection files...")
     print("-" * 50)
 
-    # Load development feature flags
-    dev_features = load_config()
+    # Load site config; extract development feature flags and active language
+    config = load_config()
+    dev_features = config.get('development-features', {}) or {}
+    telar_language = config.get('telar_language', 'en') or 'en'
 
     # Support both old names (hide_*) and new names (skip_*), new takes precedence
     # CLI flags also apply (union of CLI and config flags)
@@ -733,8 +752,9 @@ def main():
         generate_stories()
     print()
 
-    # Always generate pages
-    generate_pages()
+    # Always generate pages (passes active language so localized sister files
+    # like acerca.md/about.md can be selected at build time)
+    generate_pages(telar_language=telar_language)
 
     print("-" * 50)
     print("Generation complete!")

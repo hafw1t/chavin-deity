@@ -1,3 +1,34 @@
+{%- comment -%}
+  Story layout — the standalone, full-document reading experience for a single Telar
+  story. Unlike most pages it does NOT inherit the default shell; it is its own complete
+  HTML document so it can own the scroll surface, fixed navigation, and viewer plates
+  without the site header/footer competing for the viewport.
+
+  What it renders — the document <head> (same cascade-layer + Bootstrap + theme-font setup
+  as the default layout, plus a block of inline JS that hands localized strings and config
+  flags to the client), then a <body class="story-page"> containing: a fixed back
+  navigation button, a floating share button, the scroll surface, the intro card (title,
+  subtitle, optional byline/description, optional table of contents, and any author-facing
+  configuration warnings), and a hidden `step-data` block. That hidden block is the heart of
+  the page — for each story step it emits a `story-step.html` include carrying the question,
+  answer, object reference, and viewport coordinates (x/y/zoom/page) plus clip and layer
+  metadata; card-pool.js reads these at init to build the visual scroll-driven cards. The
+  layout closes by loading OpenSeadragon, the Telar core and story bundles, and conditionally
+  the unlock overlay for protected stories.
+
+  Key context — `page.data_file` names the story's data file under `site.data`; its first
+  entry may be a `_metadata` row carrying viewer warnings and feature flags (e.g. has_latex).
+  `lang` resolves from `site.telar_language` with an English fallback and supplies every
+  user-facing string. Theme fonts derive from `site.data.themes[site.telar_theme]`.
+
+  Non-obvious behaviour — encrypted (protected) stories take a deliberately leak-free path:
+  jekyll-seo-tag is bypassed in favour of a generic description and canonical URL, the byline
+  and description are suppressed from the intro card, and the steps are NOT rendered server-side
+  (an empty container is left for story-unlock.js to populate after decryption), so authored
+  content never ships in the HTML before the reader supplies the key. KaTeX is loaded lazily,
+  only after storyData reveals the story uses LaTeX. "Christmas tree mode" is a development
+  flag that decorates warning headings.
+{%- endcomment -%}
 <!DOCTYPE html>
 <html lang="en">
 <head>
@@ -5,8 +36,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>{% if page.title %}{{ page.title }} | {% endif %}{{ site.title }}</title>
 
-  <!-- Bootstrap 5 CSS -->
-  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
+  <!-- Bootstrap 5 CSS — loaded into the third-party layer so Telar rules win by layer order -->
+  <style>@layer reset, third-party, telar-base, telar-bootstrap-overrides, telar-components, telar-overrides;</style>
+  <link rel="preload" as="style" href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css">
+  <style>@import url('https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css') layer(third-party);</style>
 
   <!-- Load language data with fallback to English -->
   {% if site.telar_language and site.data.languages[site.telar_language] %}
@@ -66,6 +99,22 @@
     cardMessiness: {{ site.card_messiness | default: 20 }}
   };
 
+  /*
+    Expose IIIF viewer lang strings to JavaScript (used by iiif-viewer.js's
+    pagination chrome + error UI). Mirrors the window.telarLang precedent.
+
+    Expone los textos del visor IIIF a JavaScript (usados por la paginación
+    y la interfaz de error de iiif-viewer.js). Sigue el patrón de window.telarLang.
+  */
+  window.telarViewerLang = {
+    prev_page: "{{ lang.object.viewer.prev_page }}",
+    next_page: "{{ lang.object.viewer.next_page }}",
+    page_input_label: "{{ lang.object.viewer.page_input_label }}",
+    page_input_aria: "{{ lang.object.viewer.page_input_aria }}",
+    image_unavailable_title: {{ lang.object.viewer.image_unavailable_title | jsonify }},
+    image_unavailable_detail: {{ lang.object.viewer.image_unavailable_detail | jsonify }}
+  };
+
   // If Christmas Tree Mode is active, add 🎄 to all warning headings
   if (window.christmasTreeMode) {
     document.addEventListener('DOMContentLoaded', function() {
@@ -94,14 +143,27 @@
   <!-- Custom CSS -->
   <link rel="stylesheet" href="{{ '/assets/css/telar.css' | relative_url }}?v={{ site.telar.version }}">
 
+  {% if is_encrypted %}
+  {%- comment -%}
+    Protected story: emit only leak-free SEO. jekyll-seo-tag would pull page.description (and any
+    excerpt) into <meta name="description"> / og:description, exposing authored content that is
+    meant to live behind the unlock gate — and gated content should not get a rich social preview.
+    The public title is already set in <title> above; here we add just a generic description and the
+    canonical URL.
+  {%- endcomment -%}
+  <meta name="description" content="{{ site.description }}">
+  <link rel="canonical" href="{{ page.url | absolute_url }}">
+  {% else %}
   {% seo %}
+  {% endif %}
 </head>
 <body class="story-page">
-  <!-- Fixed Back to Home Button (hidden in embed mode) -->
+  <!-- Fixed navigation button: Back to Home on intro, Back to Start elsewhere -->
   <nav aria-label="Site navigation">
-    <a href="{{ '/' | relative_url }}" class="btn-home">
-      <svg class="btn-home-icon" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
-      <span class="btn-home-text">{{ lang.buttons.back_to_home }}</span>
+    <a href="{{ '/' | relative_url }}" class="btn-nav-back" id="btn-nav-back" data-home-url="{{ '/' | relative_url }}" data-home-text="{{ lang.buttons.back_to_home }}" data-start-text="{{ lang.buttons.back_to_start | default: 'Back to Start' }}">
+      <svg class="btn-nav-icon btn-nav-icon--home" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 21v-8a1 1 0 0 0-1-1h-4a1 1 0 0 0-1 1v8"/><path d="M3 10a2 2 0 0 1 .709-1.528l7-6a2 2 0 0 1 2.582 0l7 6A2 2 0 0 1 21 10v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>
+      <svg class="btn-nav-icon btn-nav-icon--start" xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 19V5"/><path d="m5 12 7-7 7 7"/></svg>
+      <span class="btn-nav-text">{{ lang.buttons.back_to_home }}</span>
     </a>
   </nav>
 
@@ -113,24 +175,51 @@
     <div class="card-stack">
 
       <!-- Intro (z-index: 0 — covered by first viewer plate which is z-index 100) -->
-      <div class="story-intro" data-step="0" data-step-index="0" style="z-index: 0;">
+      <div class="story-intro{% if page.show_sections %} story-intro--toc{% endif %}" data-step="0" data-step-index="0" style="z-index: 0;">
         <div class="intro-vignette"></div>
         <div class="intro-floating-card">
           {% if page.demo %}
           <p class="intro-demo-label">{{ lang.story.demo_label }}</p>
           {% endif %}
-          {% unless page.demo %}
-          {% if page.story_number %}<h1 class="intro-title">{{ page.story_number }}.</h1>{% endif %}
-          {% endunless %}
           <h1 class="intro-title">{{ page.title }}</h1>
           {% if page.subtitle %}
           <h2 class="intro-subtitle">{{ page.subtitle }}</h2>
           {% endif %}
+          {%- comment -%}
+            For a protected (encrypted) story, the byline and description are author content that
+            should stay behind the unlock gate — only the title and subtitle are documented as public.
+            Suppress them from the intro card (and, below, from the SEO/OpenGraph meta).
+          {%- endcomment -%}
+          {% unless is_encrypted %}
           {% if page.byline %}
           <p class="intro-byline">{{ page.byline | markdownify | remove: '<p>' | remove: '</p>' }}</p>
           {% endif %}
           {% if page.description %}
           <p class="intro-description">{{ page.description }}</p>
+          {% endif %}
+          {% endunless %}
+
+          {% if page.show_sections and page.data_file %}
+            {% assign data_name = page.data_file %}
+            {% assign story_steps = site.data[data_name] %}
+            {% assign section_cards = "" | split: "" %}
+            {% for s in story_steps %}
+              {% if s._metadata %}{% continue %}{% endif %}
+              {% assign obj = s.object | default: "" %}
+              {% if obj == "" and s.question %}
+                {% assign section_cards = section_cards | push: s %}
+              {% endif %}
+            {% endfor %}
+            {% if section_cards.size > 0 %}
+            <nav class="intro-toc" aria-label="Sections">
+              <p class="intro-toc-heading">{{ lang.story.sections_heading | default: "Sections" }}</p>
+              <ul>
+                {% for sc in section_cards %}
+                <li><a href="#s{{ sc.step }}" class="intro-toc-link" data-target-step="{{ sc.step }}">{{ sc.question }}</a></li>
+                {% endfor %}
+              </ul>
+            </nav>
+            {% endif %}
           {% endif %}
 
           {% if page.data_file %}
@@ -236,12 +325,8 @@
   <!-- Bootstrap 5 JS Bundle -->
   <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 
-  <!-- Tify IIIF Viewer -->
-  <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/tify@0.35.0/dist/tify.css">
-  <script type="module">
-    import Tify from 'https://cdn.jsdelivr.net/npm/tify@0.35.0/dist/tify.js';
-    window.Tify = Tify;
-  </script>
+  <!-- IIIF viewer (OpenSeadragon — vendored, see assets/vendor/) -->
+  <script src="{{ '/assets/vendor/openseadragon.min.js' | relative_url }}"></script>
 
   <!-- KaTeX for LaTeX rendering (loaded dynamically if story has LaTeX) -->
   <script>
@@ -284,7 +369,9 @@
                     renderMathInElement(element, {
                       delimiters: katexDelimiters,
                       throwOnError: false,
-                      trust: true
+                      // Permit \href only for safe URL schemes; other trust-gated
+                      // commands render as literal text.
+                      trust: function (ctx) { return ctx.command === '\\href' && /^(https?:|mailto:)/.test(ctx.url); }
                     });
                   }
                 };
